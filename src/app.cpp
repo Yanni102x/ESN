@@ -14,6 +14,7 @@ namespace {
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kTrayId = 1;
 constexpr UINT kMsgRemoveNote = WM_APP + 7;
+constexpr UINT kMsgSaveComplete = WM_APP + 8;
 constexpr UINT_PTR kSaveTimer = 1;
 constexpr UINT_PTR kRemindTimer = 2;
 constexpr UINT_PTR kTopmostTimer = 3;
@@ -75,6 +76,7 @@ bool App::init(HINSTANCE hinst) {
       LoadImageW(hinst_, MAKEINTRESOURCEW(101), IMAGE_ICON, cx * 2, cy * 2, LR_DEFAULTCOLOR));
 
   add_tray_icon();
+  save_now();  // 规范化首次/恢复数据，并在托盘可用后提示保存失败
   reapply_hotkeys(true);
 
   for (auto& note : store_.notes) {
@@ -187,14 +189,19 @@ void App::discard_render_target() {
 }
 
 void App::set_skin(Skin skin) {
+  if (store_.settings.skin == skin_key(skin)) return;
   store_.settings.skin = skin_key(skin);
   apply_theme();
   schedule_save();
 }
 
 void App::set_checked_hidden(bool hidden) {
+  if (store_.settings.checked_hidden == hidden) return;
   store_.settings.checked_hidden = hidden;
-  for (auto& window : windows_) window->invalidate();
+  for (auto& window : windows_) {
+    window->refresh_visibility();
+    window->invalidate();
+  }
   schedule_save();
 }
 
@@ -288,7 +295,37 @@ void App::schedule_save() {
 
 void App::save_now() {
   if (main_) KillTimer(main_, kSaveTimer);
-  store_.save();
+  persist_store();
+}
+
+bool App::persist_store() {
+  ++save_generation_;  // 已排队的旧完成消息不能覆盖这次同步保存的结果。
+  save_worker_.flush();
+  const bool ok = store_.save();
+  report_save_result(ok);
+  return ok;
+}
+
+void App::save_in_background() {
+  Store::SaveData data;
+  const UINT_PTR generation = ++save_generation_;
+  if (!store_.prepare_save(&data) ||
+      !save_worker_.submit(std::move(data), main_, kMsgSaveComplete, generation)) {
+    report_save_result(false);
+  }
+}
+
+void App::report_save_result(bool ok) {
+  if (ok) {
+    save_error_notified_ = false;
+    return;
+  }
+
+  logf(L"[app] save failed dir=%s", store_.data_dir().c_str());
+  if (tray_added_ && !save_error_notified_) {
+    notify(L"ESN", L"数据保存失败，请检查数据目录权限或磁盘空间。");
+    save_error_notified_ = true;
+  }
 }
 
 void App::new_note() {
@@ -436,8 +473,10 @@ void App::set_item_remind(long long when_ms) {
   auto& items = context_note_->note().items;
   if (context_item_ >= int(items.size())) return;
   auto& target = items[size_t(context_item_)];
+  if (target.remind == when_ms && (when_ms <= 0 || !target.done)) return;
   target.remind = when_ms;
   if (when_ms > 0) target.done = false;  // 设提醒意味着这件事还要做
+  context_note_->refresh_visibility();
   context_note_->invalidate();
   schedule_save();
 }
@@ -752,7 +791,7 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == kSaveTimer) {
         KillTimer(main_, kSaveTimer);
-        store_.save();
+        save_in_background();
       } else if (wp == kRemindTimer) {
         KillTimer(main_, kRemindTimer);
         fire_due_reminders();
@@ -765,6 +804,9 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
           }
         }
       }
+      return 0;
+    case kMsgSaveComplete:
+      if (UINT_PTR(lp) == save_generation_) report_save_result(wp != 0);
       return 0;
     case kMsgRemoveNote: {
       auto* target = reinterpret_cast<NoteWindow*>(lp);

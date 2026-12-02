@@ -9,3 +9,4 @@ CMakeUserPresets.json
 *.ilk
 compile_commands.json
 .clangd
+.cache/

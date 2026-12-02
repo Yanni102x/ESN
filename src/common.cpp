@@ -152,18 +152,58 @@ long long now_ms() {
   return static_cast<long long>((v.QuadPart - 116444736000000000ULL) / 10000ULL);
 }
 
+bool advance_calendar_day(SYSTEMTIME* local) {
+  if (!local || local->wYear < 1601 || local->wYear > 9999 ||
+      local->wMonth < 1 || local->wMonth > 12) return false;
+  const auto leap_year = [](WORD year) {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+  };
+  const auto days_in_month = [&](WORD year, WORD month) -> WORD {
+    switch (month) {
+      case 2: return leap_year(year) ? 29 : 28;
+      case 4:
+      case 6:
+      case 9:
+      case 11: return 30;
+      default: return 31;
+    }
+  };
+  const WORD month_days = days_in_month(local->wYear, local->wMonth);
+  if (local->wDay < 1 || local->wDay > month_days) return false;
+  if (local->wYear == 9999 && local->wMonth == 12 && local->wDay == 31) return false;
+  if (local->wDay < month_days) {
+    ++local->wDay;
+  } else {
+    local->wDay = 1;
+    if (local->wMonth < 12) {
+      ++local->wMonth;
+    } else {
+      local->wMonth = 1;
+      ++local->wYear;
+    }
+  }
+  local->wDayOfWeek = WORD((local->wDayOfWeek + 1) % 7);
+  return true;
+}
+
 long long tomorrow_nine_ms() {
   SYSTEMTIME st{};
   GetLocalTime(&st);
-  st.wDay += 1;
+  const long long result = tomorrow_nine_ms(st, nullptr);
+  return result > 0 ? result : now_ms() + 12LL * 3600 * 1000;
+}
+
+long long tomorrow_nine_ms(const SYSTEMTIME& local_now, const TIME_ZONE_INFORMATION* zone) {
+  SYSTEMTIME st = local_now;
+  if (!advance_calendar_day(&st)) return 0;
   st.wHour = 9;
   st.wMinute = 0;
   st.wSecond = 0;
   st.wMilliseconds = 0;
-  FILETIME local{};
-  if (!SystemTimeToFileTime(&st, &local)) return now_ms() + 12LL * 3600 * 1000;
+  SYSTEMTIME utc_time{};
+  if (!TzSpecificLocalTimeToSystemTime(zone, &st, &utc_time)) return 0;
   FILETIME utc{};
-  if (!LocalFileTimeToFileTime(&local, &utc)) return now_ms() + 12LL * 3600 * 1000;
+  if (!SystemTimeToFileTime(&utc_time, &utc)) return 0;
   ULARGE_INTEGER v{};
   v.LowPart = utc.dwLowDateTime;
   v.HighPart = utc.dwHighDateTime;

@@ -21,16 +21,27 @@ class NoteWindow {
   void show(bool visible);
   void ensure_visible();
   void refresh_theme();
+  void refresh_visibility();
   void delete_item(int item_index);
 
  private:
+  friend struct NoteWindowTestAccess;
   enum class EditKind { None, Item, Name };
+
+  struct TextCache {
+    std::wstring text;
+    float width = 0;
+    float height = 0;
+    ComPtr<IDWriteTextLayout> layout;
+  };
 
   struct RowCache {
     std::wstring text;
     bool done = false;
     float width = 0;
     ComPtr<IDWriteTextLayout> layout;
+    std::wstring clock_text;
+    ComPtr<IDWriteTextLayout> clock_layout;
   };
 
   static LRESULT CALLBACK s_wnd_proc(HWND, UINT, WPARAM, LPARAM);
@@ -54,10 +65,15 @@ class NoteWindow {
   void ensure_edit();
   void ensure_rt();
   void discard_rt();
-  void paint_card();
+  HRESULT paint_region(HDC dc, const RECT& dirty);
+  void paint_card(const RECT* dirty = nullptr);
   void paint_header(ID2D1RenderTarget* rt);
-  void paint_rows(ID2D1RenderTarget* rt);
+  void paint_rows(ID2D1RenderTarget* rt, const RECT* dirty = nullptr);
   void paint_footer(ID2D1RenderTarget* rt);
+  IDWriteTextLayout* text_layout(TextCache& cache, std::wstring_view text,
+                                IDWriteTextFormat* format, float width, float height,
+                                DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING);
+  void clear_text_caches();
   ID2D1SolidColorBrush* brush(int index);
 
   int S(int v) const;
@@ -68,7 +84,10 @@ class NoteWindow {
   int list_top() const;
   int list_bottom() const;
 
-  std::vector<int> visible_items() const;
+  const std::vector<int>& visible_items() const;
+  void mark_items_changed();
+  int visible_row_at_y(int y) const;
+  void invalidate_row(int row);
   int item_at_y(int y) const;
   int edge_at(int x, int y) const;
   void on_resize_move(int x, int y);
@@ -143,5 +162,8 @@ class NoteWindow {
   ComPtr<ID2D1StrokeStyle> stroke_round_;
   ComPtr<ID2D1PathGeometry> pin_geo_;
   std::vector<std::pair<std::wstring, RowCache>> cache_;
+  mutable std::vector<int> visible_cache_;
+  mutable bool visible_cache_valid_ = false;
+  TextCache title_cache_, hint_cache_, add_cache_, count_cache_;
   bool dark_frame_applied_ = false;
 };

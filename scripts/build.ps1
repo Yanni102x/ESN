@@ -1,4 +1,4 @@
-﻿param([switch]$Clean)
+﻿param([switch]$Clean, [switch]$Test, [switch]$BenchmarkSave)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -21,16 +21,26 @@ if ($Clean) { Remove-Item (Join-Path $root "build") -Recurse -Force -ErrorAction
 
 $build = Join-Path $root "build"
 $gen = if (Test-Path (Join-Path $build "CMakeCache.txt")) { "" } else { "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release" }
+$testOption = if ($Test -or $BenchmarkSave) { "-DBUILD_TESTING=ON" } else { "" }
 
 $cmd = @(
   "call `"$vcvars`" >nul",
   "cd /d `"$root`"",
-  "cmake -S . -B build $($gen -join ' ')",
+  "cmake -S . -B build $($gen -join ' ') $testOption",
   "cmake --build build"
 ) -join " && "
 
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "构建失败（exit $LASTEXITCODE）" }
+
+if ($Test) {
+  & ctest --test-dir $build --output-on-failure -C Release
+  if ($LASTEXITCODE -ne 0) { throw "回归测试失败（exit $LASTEXITCODE）" }
+}
+if ($BenchmarkSave) {
+  & (Join-Path $build "dist\esn_tests.exe") --benchmark-save
+  if ($LASTEXITCODE -ne 0) { throw "保存耗时测量失败（exit $LASTEXITCODE）" }
+}
 
 $exe = Join-Path $build "dist\ESN.exe"
 Write-Host ""

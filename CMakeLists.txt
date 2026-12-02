@@ -18,6 +18,7 @@ set(SOURCES
   src/main.cpp
   src/common.cpp
   src/store.cpp
+  src/save_worker.cpp
   src/note_window.cpp
   src/reminder_picker.cpp
   src/settings_window.cpp
@@ -57,4 +58,23 @@ if(MSVC)
 else()
   target_compile_options(esn PRIVATE -Wall -Wextra -municode)
   target_link_options(esn PRIVATE -municode -mwindows -static -s)
+endif()
+
+option(BUILD_TESTING "Build ESN regression tests" OFF)
+include(CTest)
+if(BUILD_TESTING)
+  set(TEST_SOURCES ${SOURCES})
+  list(REMOVE_ITEM TEST_SOURCES src/main.cpp)
+  add_executable(esn_tests tests/regression_tests.cpp ${TEST_SOURCES})
+  foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES LINK_OPTIONS)
+    get_target_property(value esn ${prop})
+    if(value)
+      if(prop STREQUAL "LINK_OPTIONS" AND NOT MSVC)
+        list(REMOVE_ITEM value -mwindows)
+      endif()
+      set_property(TARGET esn_tests PROPERTY ${prop} "${value}")
+    endif()
+  endforeach()
+  add_test(NAME esn_regressions COMMAND esn_tests)
+  set_tests_properties(esn_regressions PROPERTIES TIMEOUT 60)
 endif()

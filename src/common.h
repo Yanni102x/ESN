@@ -60,7 +60,9 @@ std::wstring format_hotkey(const Hotkey& hk);
 
 // Unix 毫秒时间戳
 long long now_ms();
+bool advance_calendar_day(SYSTEMTIME* local);
 long long tomorrow_nine_ms();
+long long tomorrow_nine_ms(const SYSTEMTIME& local_now, const TIME_ZONE_INFORMATION* zone);
 std::wstring format_clock(long long ms);   // HH:mm
 
 // 调试日志：总是输出到调试器；设置 ESN_LOG=<路径> 时追加到文件

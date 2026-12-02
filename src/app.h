@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "store.h"
+#include "save_worker.h"
 
 class NoteWindow;
 
@@ -91,6 +92,7 @@ class App {
   void apply_theme();
 
  private:
+  friend struct NoteWindowTestAccess;
   LRESULT handle(UINT msg, WPARAM wp, LPARAM lp);
   void on_tray_event(UINT event);
   void on_hotkey(int id);
@@ -101,6 +103,9 @@ class App {
   bool read_autostart();
   std::wstring exe_path();
   void fire_due_reminders();
+  bool persist_store();
+  void save_in_background();
+  void report_save_result(bool ok);
   void notify(const std::wstring& title, const std::wstring& text);
   void set_item_remind(long long when_ms);
   void add_skin_items(HMENU menu);
@@ -117,11 +122,14 @@ class App {
   std::unordered_map<int, std::unique_ptr<TextFormats>> formats_;
   ComPtr<ID2D1SolidColorBrush> brushes_[10];
   Store store_;
+  SaveWorker save_worker_;
+  UINT_PTR save_generation_ = 0;
   Palette palette_{};
   std::vector<std::unique_ptr<NoteWindow>> windows_;
   NoteWindow* context_note_ = nullptr;
   int context_item_ = -1;
   bool tray_added_ = false;
+  bool save_error_notified_ = false;
   bool hotkey_ok_[2]{};
   UINT msg_activate_ = 0;
   UINT msg_taskbar_created_ = 0;

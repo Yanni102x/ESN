@@ -2,6 +2,8 @@
 
 #include "common.h"
 
+#include <cstdlib>
+
 struct Item {
   std::wstring id;
   std::wstring text;
@@ -28,6 +30,14 @@ struct Settings {
 
 class Store {
  public:
+  struct SaveData {
+    struct FreeJson {
+      void operator()(char* data) const { std::free(data); }
+    };
+    std::wstring path, backup, temp;
+    std::unique_ptr<char, FreeJson> json;
+    size_t size = 0;
+  };
   static constexpr int kMaxNotes = 12;
   static constexpr int kMaxItems = 200;
   static constexpr int kMaxItemChars = 512;
@@ -35,9 +45,11 @@ class Store {
 
   bool load();
   bool save();
+  bool prepare_save(SaveData* data);
+  static bool write_save(const SaveData& data);
   std::wstring new_id(const wchar_t* prefix);
   void seed_first_run();
-  std::wstring data_dir() const { return dir_; }
+  const std::wstring& data_dir() const { return dir_; }
 
   Settings settings;
   std::vector<std::unique_ptr<Note>> notes;
@@ -47,7 +59,10 @@ class Store {
   std::wstring backup_path() const;
   std::wstring temp_path() const;
   bool parse(const char* json, size_t size);
+  bool restore_backup();
 
   std::wstring dir_;
   unsigned long long counter_ = 1;
+  bool backup_recovery_failed_ = false;
+  bool unsupported_schema_ = false;
 };
