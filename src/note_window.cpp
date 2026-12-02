@@ -1,6 +1,7 @@
 #include "note_window.h"
 
 #include <algorithm>
+#include <cmath>
 #include <commctrl.h>
 #include <cwchar>
 #include <cwctype>
@@ -19,6 +20,23 @@
 namespace {
 
 constexpr int kDwmCornerRound = 2;
+constexpr UINT_PTR kHoverScrollTimer = 1;
+constexpr UINT kHoverScrollInterval = 30;
+constexpr double kHoverScrollStartPause = 800;
+constexpr double kHoverScrollEndPause = 1200;
+constexpr float kHoverScrollSpeed = 32;  // 96 DPI 下每秒像素
+
+std::wstring single_line_text(std::wstring_view text) {
+  std::wstring result;
+  result.reserve(text.size());
+  for (size_t i = 0; i < text.size(); ++i) {
+    const wchar_t ch = text[i];
+    if (ch == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+    result += (ch == L'\r' || ch == L'\n' || ch == L'\t' || ch == L'\v' ||
+               ch == L'\f' || ch == 0x2028 || ch == 0x2029) ? L' ' : ch;
+  }
+  return result;
+}
 
 std::wstring trim(std::wstring text) {
   size_t begin = 0;
@@ -103,8 +121,9 @@ void NoteWindow::refresh_theme() {
 }
 
 void NoteWindow::refresh_visibility() {
-  visible_cache_valid_ = false;
+  mark_items_changed();
   clamp_scroll();
+  if (edit_kind_ != EditKind::None) move_edit();
 }
 
 void NoteWindow::sync_topmost() {
@@ -144,8 +163,11 @@ void NoteWindow::ensure_visible() {
   }
 }
 
+void NoteWindow::finish_edit() { commit_edit(false); }
+
 void NoteWindow::begin_rename() {
   if (!hwnd_) return;
+  on_mouse_leave();
   ensure_edit();
   if (!edit_) return;
   if (edit_kind_ != EditKind::None) commit_edit(false);
@@ -249,6 +271,12 @@ LRESULT NoteWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEWHEEL:
       on_wheel(GET_WHEEL_DELTA_WPARAM(wp));
       return 0;
+    case WM_TIMER:
+      if (wp == kHoverScrollTimer) {
+        on_hover_scroll_timer();
+        return 0;
+      }
+      break;
     case WM_KEYDOWN:
       on_key_down(wp);
       return 0;
@@ -298,6 +326,7 @@ LRESULT NoteWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
       App::get().remove_note(this);
       return 0;
     case WM_DESTROY:
+      stop_hover_scroll();
       discard_rt();
       hwnd_ = nullptr;
       return 0;
@@ -353,9 +382,12 @@ void NoteWindow::ensure_edit() {
 void NoteWindow::on_size(int w, int h) {
   width_ = w;
   height_ = h;
+  stop_hover_scroll();
+  hover_row_ = -1;
+  row_geometry_valid_ = false;
   // DC 渲染目标无需 Resize：每次绘制都会 BindDC 到当前客户区
-  if (edit_kind_ != EditKind::None) move_edit();
   clamp_scroll();
+  if (edit_kind_ != EditKind::None) move_edit();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -368,6 +400,7 @@ void NoteWindow::on_dpi_changed(int dpi, const RECT* suggested) {
     SendMessageW(edit_, WM_SETFONT,
                  reinterpret_cast<WPARAM>(App::get().formats(dpi_).font), TRUE);
   }
+  clamp_scroll();
   if (edit_kind_ != EditKind::None) move_edit();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -379,6 +412,74 @@ int NoteWindow::row_h() const { return S(32); }
 int NoteWindow::pad() const { return S(14); }
 int NoteWindow::list_top() const { return header_h(); }
 int NoteWindow::list_bottom() const { return height_ - footer_h(); }
+
+float NoteWindow::item_text_left(const Item& item) const {
+  return float(pad() + S(2) + S(15) + S(10) + S(14) * item.indent);
+}
+
+float NoteWindow::item_text_width(const Item& item) const {
+  const int badge = S(30) + (item.remind > 0 ? S(44) : 0);
+  return std::max(1.0f, float(width_ - pad() - badge) - item_text_left(item));
+}
+
+ComPtr<IDWriteTextLayout> NoteWindow::make_row_layout(const Item& item, float height,
+                                                       bool untrimmed) const {
+  ComPtr<IDWriteTextLayout> layout;
+  auto& app = App::get();
+  auto* format = app.formats(dpi_).body.Get();
+  if (!format || item.text.empty()) return layout;
+  const std::wstring text = item.expanded ? item.text : single_line_text(item.text);
+  if (FAILED(app.dwrite()->CreateTextLayout(text.c_str(), UINT32(text.size()), format,
+                                            item_text_width(item), height, &layout))) return layout;
+  layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  if (item.expanded || untrimmed) {
+    DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};
+    layout->SetTrimming(&trimming, nullptr);
+  }
+  if (item.expanded) layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  if (item.done && !app.checked_hidden()) {
+    layout->SetStrikethrough(TRUE, DWRITE_TEXT_RANGE{0, UINT32(text.size())});
+  }
+  return layout;
+}
+
+void NoteWindow::ensure_row_geometry() const {
+  if (row_geometry_valid_) return;
+  const auto& rows = visible_items();
+  row_offsets_.clear();
+  row_offsets_.reserve(rows.size() + 1);
+  row_offsets_.push_back(0);
+  for (const int index : rows) {
+    const auto& item = note_->items[size_t(index)];
+    int height = row_h();
+    if (item.expanded) {
+      auto layout = make_row_layout(item, 1000000.0f);
+      DWRITE_TEXT_METRICS metrics{};
+      if (layout && SUCCEEDED(layout->GetMetrics(&metrics))) {
+        height = std::max(height, int(std::ceil(metrics.height)) + S(12));
+      }
+    }
+    row_offsets_.push_back(row_offsets_.back() + height);
+  }
+  row_geometry_valid_ = true;
+}
+
+int NoteWindow::row_offset(int visible_row) const {
+  ensure_row_geometry();
+  return row_offsets_[size_t(std::clamp(visible_row, 0, int(row_offsets_.size()) - 1))];
+}
+
+int NoteWindow::row_h(int visible_row) const {
+  const int count = int(visible_items().size());
+  if (visible_row < 0 || visible_row >= count) return row_h();
+  return row_offset(visible_row + 1) - row_offset(visible_row);
+}
+
+int NoteWindow::row_from_offset(int offset) const {
+  ensure_row_geometry();
+  return int(std::upper_bound(row_offsets_.begin(), row_offsets_.end(), offset) -
+             row_offsets_.begin()) - 1;
+}
 
 const std::vector<int>& NoteWindow::visible_items() const {
   if (visible_cache_valid_) return visible_cache_;
@@ -394,11 +495,14 @@ const std::vector<int>& NoteWindow::visible_items() const {
 }
 
 void NoteWindow::mark_items_changed() {
+  stop_hover_scroll();
+  hover_row_ = -1;
   visible_cache_valid_ = false;
+  row_geometry_valid_ = false;
 }
 
 int NoteWindow::max_scroll() const {
-  const int content = int(visible_items().size()) * row_h() + S(12);
+  const int content = row_offset(int(visible_items().size())) + S(12);
   const int view = list_bottom() - list_top();
   return std::max(0, content - view);
 }
@@ -409,8 +513,8 @@ RECT NoteWindow::item_rect(int visible_row) const {
   RECT r;
   r.left = pad();
   r.right = width_ - pad();
-  r.top = list_top() + S(6) + visible_row * row_h() - scroll_;
-  r.bottom = r.top + row_h();
+  r.top = list_top() + S(6) + row_offset(visible_row) - scroll_;
+  r.bottom = r.top + row_h(visible_row);
   return r;
 }
 
@@ -468,7 +572,7 @@ int NoteWindow::visible_row_at_y(int y) const {
   if (y < list_top() || y >= list_bottom()) return -1;
   const auto& rows = visible_items();
   if (rows.empty()) return -1;
-  const int index = (y - list_top() - S(6) + scroll_) / row_h();
+  const int index = row_from_offset(y - list_top() - S(6) + scroll_);
   if (index < 0 || index >= int(rows.size())) return -1;
   return index;
 }
@@ -479,7 +583,7 @@ int NoteWindow::item_at_y(int y) const {
 }
 
 void NoteWindow::invalidate_row(int row) {
-  if (row < 0 || !hwnd_) return;
+  if (row < 0 || row >= int(visible_items().size()) || !hwnd_) return;
   const RECT box = item_rect(row);
   const RECT dirty{0, std::max(int(box.top), list_top()), width_,
                    std::min(int(box.bottom), list_bottom())};
@@ -515,14 +619,12 @@ void NoteWindow::on_mouse_move(int x, int y) {
           drop_index_ = int(note_->items.size());
           drop_y_ = list_top();
         } else {
-          const int rel = y - list_top() - S(6) + scroll_;
-          int row = rel / row_h();
-          if (row < 0) row = 0;
-          if (row >= int(rows.size())) row = int(rows.size()) - 1;
-          const int top = list_top() + S(6) + row * row_h() - scroll_;
-          const bool after = (y - top) > row_h() / 2;
+          const int row = std::clamp(row_from_offset(y - list_top() - S(6) + scroll_),
+                                     0, int(rows.size()) - 1);
+          const RECT box = item_rect(row);
+          const bool after = y > (box.top + box.bottom) / 2;
           drop_index_ = rows[size_t(row)] + (after ? 1 : 0);
-          drop_y_ = after ? top + row_h() : top;
+          drop_y_ = after ? box.bottom : box.top;
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -534,24 +636,79 @@ void NoteWindow::on_mouse_move(int x, int y) {
     TrackMouseEvent(&tme);
     tracking_leave_ = true;
   }
-  (void)x;
-  const int row = visible_row_at_y(y);
+  const int row = x >= pad() - S(4) && x < width_ - pad() + S(4)
+                      ? visible_row_at_y(y) : -1;
   if (row != hover_row_) {
+    stop_hover_scroll();
     invalidate_row(hover_row_);
     hover_row_ = row;
     invalidate_row(hover_row_);
+    start_hover_scroll(row);
   }
 }
 
 void NoteWindow::on_mouse_leave() {
   tracking_leave_ = false;
+  stop_hover_scroll();
   if (hover_row_ != -1) {
     invalidate_row(hover_row_);
     hover_row_ = -1;
   }
 }
 
+void NoteWindow::start_hover_scroll(int row) {
+  if (row < 0 || row >= int(visible_items().size()) || edit_kind_ != EditKind::None ||
+      dragging_ || resizing_ || drag_item_ >= 0) return;
+  const auto& item = note_->items[size_t(visible_items()[size_t(row)])];
+  if (item.expanded) return;
+  auto layout = make_row_layout(item, float(row_h()), true);
+  DWRITE_TEXT_METRICS metrics{};
+  if (!layout || FAILED(layout->GetMetrics(&metrics))) return;
+  const float overflow = metrics.widthIncludingTrailingWhitespace - item_text_width(item);
+  if (overflow <= 1.0f) return;
+  hover_scroll_layout_ = std::move(layout);
+  hover_scroll_row_ = row;
+  hover_scroll_limit_ = std::ceil(overflow);
+  hover_scroll_offset_ = 0;
+  hover_scroll_started_ = GetTickCount64();
+  if (hwnd_) SetTimer(hwnd_, kHoverScrollTimer, kHoverScrollInterval, nullptr);
+}
+
+void NoteWindow::stop_hover_scroll() {
+  if (hwnd_) KillTimer(hwnd_, kHoverScrollTimer);
+  hover_scroll_row_ = -1;
+  hover_scroll_offset_ = 0;
+  hover_scroll_limit_ = 0;
+  hover_scroll_layout_.Reset();
+}
+
+void NoteWindow::advance_hover_scroll(ULONGLONG now) {
+  if (hover_scroll_row_ < 0 || now < hover_scroll_started_) return;
+  const double speed = fpx(kHoverScrollSpeed, dpi_) / 1000.0;
+  const double duration = hover_scroll_limit_ / speed;
+  const double phase = std::fmod(double(now - hover_scroll_started_),
+                                 kHoverScrollStartPause + duration + kHoverScrollEndPause);
+  const float offset = float(std::clamp((phase - kHoverScrollStartPause) * speed,
+                                       0.0, double(hover_scroll_limit_)));
+  if (offset != hover_scroll_offset_) {
+    hover_scroll_offset_ = offset;
+    invalidate_row(hover_scroll_row_);
+  }
+}
+
+void NoteWindow::on_hover_scroll_timer() {
+  POINT point{};
+  if (!GetCursorPos(&point) || WindowFromPoint(point) != hwnd_ || !IsWindowVisible(hwnd_)) {
+    on_mouse_leave();
+    return;
+  }
+  ScreenToClient(hwnd_, &point);
+  on_mouse_move(point.x, point.y);
+  advance_hover_scroll(GetTickCount64());
+}
+
 void NoteWindow::on_lbutton_down(int x, int y) {
+  on_mouse_leave();
   const int edge = edge_at(x, y);
   if (edge != 0) {
     resizing_ = true;
@@ -651,6 +808,7 @@ void NoteWindow::on_resize_move(int x, int y) {
 }
 
 void NoteWindow::on_lbutton_up() {
+  on_mouse_leave();
   if (drag_active_) {
     const int from = drag_item_;
     const int to = drop_index_;
@@ -671,7 +829,14 @@ void NoteWindow::on_lbutton_up() {
     App::get().schedule_save();
     return;
   }
-  if (!dragging_) return;
+  if (!dragging_) {
+    POINT point{};
+    if (GetCursorPos(&point) && WindowFromPoint(point) == hwnd_) {
+      ScreenToClient(hwnd_, &point);
+      on_mouse_move(point.x, point.y);
+    }
+    return;
+  }
   dragging_ = false;
   ReleaseCapture();
   RECT rc;
@@ -691,6 +856,7 @@ void NoteWindow::on_lbutton_dblclk(int x, int y) {
 }
 
 void NoteWindow::on_rbutton_up(int x, int y) {
+  on_mouse_leave();
   POINT pt{x, y};
   ClientToScreen(hwnd_, &pt);
   const int index = item_at_y(y);
@@ -703,9 +869,16 @@ void NoteWindow::on_rbutton_up(int x, int y) {
 }
 
 void NoteWindow::on_wheel(int delta) {
+  on_mouse_leave();
   scroll_ -= delta / WHEEL_DELTA * row_h() * 2;
   clamp_scroll();
+  if (edit_kind_ != EditKind::None) move_edit();
   InvalidateRect(hwnd_, nullptr, FALSE);
+  POINT point{};
+  if (GetCursorPos(&point) && WindowFromPoint(point) == hwnd_) {
+    ScreenToClient(hwnd_, &point);
+    on_mouse_move(point.x, point.y);
+  }
 }
 
 void NoteWindow::on_key_down(WPARAM key) {
@@ -896,14 +1069,13 @@ void NoteWindow::paint_rows(ID2D1RenderTarget* rt, const RECT* dirty) {
 
   rt->PushAxisAlignedClip(D2D1::RectF(0, float(top), float(width_), float(bottom)),
                           D2D1_ANTIALIAS_MODE_ALIASED);
-  const bool hide_done = App::get().checked_hidden();
   const long long now = now_ms();
-  const int first_row = std::max(0, (scroll_ - S(6)) / row_h());
-  const int end_row = std::min(int(rows.size()),
-                               (scroll_ + bottom - top - S(6)) / row_h() + 1);
-  const int paint_first = dirty ? std::max(first_row, (scroll_ + int(dirty->top) - top - S(6)) / row_h())
+  const int first_row = std::clamp(row_from_offset(scroll_ - S(6)), 0, int(rows.size()));
+  const int end_row = std::clamp(row_from_offset(scroll_ + bottom - top - S(6) - 1) + 1,
+                                 0, int(rows.size()));
+  const int paint_first = dirty ? std::max(first_row, row_from_offset(scroll_ + int(dirty->top) - top - S(6)))
                                : first_row;
-  const int paint_end = dirty ? std::min(end_row, (scroll_ + int(dirty->bottom) - top - S(6)) / row_h() + 1)
+  const int paint_end = dirty ? std::min(end_row, row_from_offset(scroll_ + int(dirty->bottom) - top - S(6) - 1) + 1)
                              : end_row;
 
   for (int row = paint_first; row < paint_end; ++row) {
@@ -938,36 +1110,30 @@ void NoteWindow::paint_rows(ID2D1RenderTarget* rt, const RECT* dirty) {
     }
 
     if (!fmts.body) continue;
-    const float indent = float(S(14) * item.indent);
-    const float text_left = float(cr.right) + S(10) + indent;
-    const float badge = float(S(30)) + (item.remind > 0 ? float(S(44)) : 0.0f);
-    const float text_width = float(box.right) - text_left - badge;
-    if (text_width <= 4.0f) continue;
+    const float text_left = item_text_left(item);
+    const float text_width = item_text_width(item);
+    const float text_height = float(row_h(row) - (item.expanded ? S(12) : 0));
 
     RowCache& cache = *row_cache(item.id);
     if (!cache.layout || cache.text != item.text || cache.done != item.done ||
-        cache.width != text_width) {
+        cache.expanded != item.expanded || cache.width != text_width || cache.height != text_height) {
       cache.text = item.text;
       cache.done = item.done;
+      cache.expanded = item.expanded;
       cache.width = text_width;
-      cache.layout.Reset();
-      if (!item.text.empty()) {
-        ComPtr<IDWriteTextLayout> layout;
-        if (SUCCEEDED(App::get().dwrite()->CreateTextLayout(
-                item.text.c_str(), UINT32(item.text.size()), fmts.body.Get(), text_width,
-                float(row_h()), &layout))) {
-          layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-          if (item.done && !hide_done) {
-            DWRITE_TEXT_RANGE range{0, UINT32(item.text.size())};
-            layout->SetStrikethrough(TRUE, range);
-          }
-          cache.layout = std::move(layout);
-        }
-      }
+      cache.height = text_height;
+      cache.layout = make_row_layout(item, text_height);
     }
-    if (cache.layout) {
-      rt->DrawTextLayout(D2D1::Point2F(text_left, float(box.top)),
-                         cache.layout.Get(), brush(item.done ? 4 : 2));
+    if (cache.layout && !(edit_kind_ == EditKind::Item && edit_item_ == index)) {
+      const bool scrolling = row == hover_scroll_row_ && hover_scroll_layout_ && hover_scroll_offset_ > 0;
+      rt->PushAxisAlignedClip(D2D1::RectF(text_left, float(box.top),
+                                         text_left + text_width, float(box.bottom)),
+                              D2D1_ANTIALIAS_MODE_ALIASED);
+      rt->DrawTextLayout(D2D1::Point2F(text_left - (scrolling ? hover_scroll_offset_ : 0),
+                                       float(box.top + (item.expanded ? S(6) : 0))),
+                         scrolling ? hover_scroll_layout_.Get() : cache.layout.Get(),
+                         brush(item.done ? 4 : 2));
+      rt->PopAxisAlignedClip();
     }
     if (fmts.small_fmt) {
       RECT cr2 = clock_rect(row);
@@ -1074,6 +1240,9 @@ IDWriteTextLayout* NoteWindow::text_layout(TextCache& cache, std::wstring_view t
 }
 
 void NoteWindow::clear_text_caches() {
+  stop_hover_scroll();
+  hover_row_ = -1;
+  row_geometry_valid_ = false;
   cache_.clear();
   title_cache_ = {};
   hint_cache_ = {};
@@ -1245,6 +1414,20 @@ void NoteWindow::remove_item(int item_index) {
 
 void NoteWindow::delete_item(int item_index) { remove_item(item_index); }
 
+void NoteWindow::set_item_expanded(int item_index, bool expanded) {
+  if (item_index < 0 || item_index >= int(note_->items.size())) return;
+  const auto id = note_->items[size_t(item_index)].id;
+  if (edit_kind_ != EditKind::None) commit_edit(false);
+  item_index = item_index_of(id);
+  if (item_index < 0 || note_->items[size_t(item_index)].expanded == expanded) return;
+  note_->items[size_t(item_index)].expanded = expanded;
+  mark_items_changed();
+  clamp_scroll();
+  scroll_into_view(item_index);
+  App::get().schedule_save();
+  invalidate();
+}
+
 void NoteWindow::add_item_and_edit(int after_item) {
   if (int(note_->items.size()) >= Store::kMaxItems) {
     MessageBeep(MB_ICONWARNING);
@@ -1261,6 +1444,7 @@ void NoteWindow::add_item_and_edit(int after_item) {
 
 void NoteWindow::begin_edit_item(int item_index) {
   if (item_index < 0 || item_index >= int(note_->items.size())) return;
+  on_mouse_leave();
   edit_new_item_ = false;
   ensure_edit();
   if (!edit_) return;
@@ -1293,12 +1477,10 @@ void NoteWindow::move_edit() {
   }
   if (visible < 0) visible = 0;
   RECT box = item_rect(visible);
-  RECT cr = check_rect(visible);
-  const int indent = edit_item_ >= 0 && edit_item_ < int(note_->items.size())
-                         ? note_->items[size_t(edit_item_)].indent
-                         : 0;
-  MoveWindow(edit_, int(cr.right) + S(10) + S(14) * indent, box.top + S(3),
-             box.right - cr.right - S(10) - S(14) * indent - S(30), row_h() - S(6), TRUE);
+  if (edit_item_ < 0 || edit_item_ >= int(note_->items.size())) return;
+  const auto& item = note_->items[size_t(edit_item_)];
+  MoveWindow(edit_, int(item_text_left(item)), box.top + S(3),
+             int(item_text_width(item)), row_h() - S(6), TRUE);
 }
 
 void NoteWindow::commit_edit(bool chain_new) {
@@ -1417,8 +1599,9 @@ void NoteWindow::scroll_into_view(int item_index) {
   }
   if (visible < 0) return;
   const int view = list_bottom() - list_top();
-  const int top = S(6) + visible * row_h();
-  if (top - scroll_ < 0) scroll_ = top;
-  if (top + row_h() - scroll_ > view) scroll_ = top + row_h() - view;
+  const int top = S(6) + row_offset(visible);
+  const int height = row_h(visible);
+  if (height >= view || top < scroll_) scroll_ = top;
+  else if (top + height - scroll_ > view) scroll_ = top + height - view;
   clamp_scroll();
 }

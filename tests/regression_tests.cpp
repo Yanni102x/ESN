@@ -83,6 +83,7 @@ void storage_roundtrip() {
   item.text = L"换行\n引号\" 与 emoji 😀";
   item.indent = 2;
   item.remind = 1900000000000LL;
+  item.expanded = true;
   check(store.save(), "save unicode data");
   Store loaded;
   check(loaded.load(), "load saved data");
@@ -92,8 +93,27 @@ void storage_roundtrip() {
   check(result.name == note.name && result.pinned && result.rect.left == -400 &&
         result.rect.right == -60, "roundtrip note and negative coordinates");
   check(result.items[0].id == item.id && result.items[0].text == item.text &&
-        result.items[0].indent == 2 && result.items[0].remind == item.remind,
-        "roundtrip escaped unicode and reminder");
+        result.items[0].indent == 2 && result.items[0].remind == item.remind && result.items[0].expanded,
+        "roundtrip escaped unicode, reminder and display mode");
+}
+
+void item_display_storage() {
+  TestDirectory dir;
+  write(dir.path / "data.json", fixture("legacy"));
+  Store legacy;
+  check(legacy.load() && !legacy.notes[0]->items[0].expanded, "legacy items default to one line");
+  write(dir.path / "data.json", R"({"schema":1,"notes":[{"items":[
+    {"text":"expanded","expanded":true}, {"text":"single","expanded":false},
+    {"text":"invalid","expanded":"true"}, {"text":"numeric","expanded":1}]}]})");
+  Store store;
+  check(store.load(), "load item display modes");
+  const auto& items = store.notes[0]->items;
+  check(items[0].expanded && !items[1].expanded && !items[2].expanded && !items[3].expanded,
+        "only boolean true enables expanded display");
+  check(store.save(), "save mixed display modes");
+  Store reloaded;
+  check(reloaded.load() && reloaded.notes[0]->items[0].expanded &&
+        !reloaded.notes[0]->items[1].expanded, "per-item display modes survive reload");
 }
 
 void backup_recovery() {
@@ -407,6 +427,173 @@ void benchmark_save() {
 }  // namespace
 
 struct NoteWindowTestAccess {
+  static void save_frame(NoteWindow& w, const void* pixels, int stride, const wchar_t* filename) {
+    const wchar_t* directory = _wgetenv(L"ESN_TEST_RENDER_DIR");
+    if (!directory || !*directory) return;
+    std::filesystem::create_directories(directory);
+    BITMAPFILEHEADER file{};
+    file.bfType = 0x4d42;
+    file.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    file.bfSize = file.bfOffBits + DWORD(w.width_ * w.height_ * 4);
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = w.width_;
+    info.biHeight = -w.height_;
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    info.biCompression = BI_RGB;
+    std::ofstream stream(std::filesystem::path(directory) / filename, std::ios::binary);
+    stream.write(reinterpret_cast<const char*>(&file), sizeof(file));
+    stream.write(reinterpret_cast<const char*>(&info), sizeof(info));
+    for (int y = 0; y < w.height_; ++y) {
+      stream.write(static_cast<const char*>(pixels) + y * stride * 4, w.width_ * 4);
+    }
+    check(bool(stream), "save optional render preview");
+  }
+
+  static void item_display(NoteWindow& w, App& app, const std::function<void()>& paint,
+                           const void* pixels, int stride) {
+    w.on_dpi_changed(96, nullptr);
+    w.on_size(340, 440);
+    const std::wstring long_text = L"长条目 😀 ABC " + std::wstring(80, L'测') + L" 结尾";
+    w.note().items = {{L"long", long_text}, {L"short", L"短条目"},
+                      {L"lines", L"第一行\r\nsecond line\n第三行 😀"}};
+    w.mark_items_changed();
+    w.scroll_ = 0;
+    paint();
+    save_frame(w, pixels, stride, L"single-line.bmp");
+    HMENU menu = app.build_item_menu(&w, 0);
+    wchar_t toggle_label[32]{};
+    GetMenuStringW(menu, kCmdItemToggleExpanded, toggle_label, 32, MF_BYCOMMAND);
+    check(std::wstring_view(toggle_label) == L"完整展示内容" &&
+          GetMenuItemID(menu, 0) == kCmdItemToggleExpanded &&
+          (GetMenuState(menu, 1, MF_BYPOSITION) & MF_SEPARATOR) != 0,
+          "single-line item offers one display toggle to expand");
+    DestroyMenu(menu);
+
+    const int first_y = w.item_rect(0).top + w.S(12);
+    w.drag_item_ = 0;
+    w.start_hover_scroll(0);
+    check(w.hover_scroll_row_ == -1, "a possible item drag does not start animation");
+    w.drag_item_ = -1;
+    w.on_mouse_move(w.S(80), first_y);
+    check(w.hover_scroll_row_ == 0 && w.hover_scroll_layout_ && w.hover_scroll_limit_ > 0,
+          "hovering long text prepares its untrimmed layout");
+    ComPtr<IDWriteTextLayout> scrolling = w.hover_scroll_layout_;
+    w.advance_hover_scroll(w.hover_scroll_started_ + 400);
+    check(w.hover_scroll_offset_ == 0, "hover pauses before scrolling");
+    w.advance_hover_scroll(w.hover_scroll_started_ + 1800);
+    check(w.hover_scroll_offset_ >= 31 && w.hover_scroll_offset_ <= 33, "hover scroll advances with time");
+    paint();
+    save_frame(w, pixels, stride, L"hover-scrolling.bmp");
+    check(w.hover_scroll_layout_.Get() == scrolling.Get(), "animation reuses its text layout");
+    const ULONGLONG duration = ULONGLONG(w.hover_scroll_limit_ / 32 * 1000);
+    w.advance_hover_scroll(w.hover_scroll_started_ + duration + 1000);
+    check(w.hover_scroll_offset_ == w.hover_scroll_limit_, "hover pauses with the final characters visible");
+    w.advance_hover_scroll(w.hover_scroll_started_ + duration + 2100);
+    check(w.hover_scroll_offset_ == 0, "hover loops back to the beginning");
+    w.on_mouse_leave();
+    check(w.hover_scroll_row_ == -1 && !w.hover_scroll_layout_ && w.hover_scroll_offset_ == 0,
+          "leaving the row releases animation and restores the first character");
+    w.on_mouse_move(w.S(80), w.item_rect(1).top + w.S(12));
+    check(w.hover_scroll_row_ == -1, "short text does not animate");
+
+    app.context_note_ = &w;
+    app.context_item_ = 0;
+    app.handle_command(kCmdItemToggleExpanded);
+    app.context_note_ = nullptr;
+    app.context_item_ = -1;
+    paint();
+    save_frame(w, pixels, stride, L"expanded.bmp");
+    check(w.note().items[0].expanded && !w.note().items[1].expanded && w.row_h(0) > w.row_h(),
+          "menu expands only the chosen item");
+    DWRITE_TEXT_METRICS metrics{};
+    check(SUCCEEDED(w.row_cache(L"long")->layout->GetMetrics(&metrics)) && metrics.lineCount > 1 &&
+          metrics.width <= w.item_text_width(w.note().items[0]) + 1, "expanded text wraps within its column");
+    check(w.item_rect(1).top == w.item_rect(0).bottom &&
+          w.item_at_y(w.item_rect(0).bottom - 1) == 0 &&
+          w.item_at_y(w.item_rect(1).top) == 1, "expanded row boundaries match hit testing");
+    w.on_mouse_move(w.S(80), first_y);
+    check(w.hover_scroll_row_ == -1, "expanded text does not animate");
+    menu = app.build_item_menu(&w, 0);
+    GetMenuStringW(menu, kCmdItemToggleExpanded, toggle_label, 32, MF_BYCOMMAND);
+    check(std::wstring_view(toggle_label) == L"一行显示" &&
+          GetMenuItemID(menu, 0) == kCmdItemToggleExpanded &&
+          (GetMenuState(menu, 1, MF_BYPOSITION) & MF_SEPARATOR) != 0,
+          "expanded item offers the same single toggle to collapse");
+    DestroyMenu(menu);
+
+    const int wide_height = w.row_h(0);
+    w.on_size(240, 440);
+    check(w.row_h(0) > wide_height, "narrowing the note recomputes expanded heights");
+    w.on_size(340, 440);
+    w.note().items[0].remind = now_ms() + 60000;
+    w.refresh_visibility();
+    check(w.row_h(0) >= wide_height, "reminder badge participates in wrapping");
+    w.on_dpi_changed(144, nullptr);
+    w.on_size(510, 660);
+    check(w.row_h(0) > wide_height, "DPI changes recompute physical row heights");
+    w.on_dpi_changed(96, nullptr);
+    w.on_size(340, 440);
+    w.note().items[0].remind = 0;
+    w.refresh_visibility();
+
+    app.context_note_ = &w;
+    app.context_item_ = 0;
+    app.handle_command(kCmdItemToggleExpanded);
+    app.context_note_ = nullptr;
+    app.context_item_ = -1;
+    check(w.row_h(0) == w.row_h() && w.note().items[0].text == long_text,
+          "single-line command collapses the row without changing text");
+    paint();
+    check(SUCCEEDED(w.row_cache(L"lines")->layout->GetMetrics(&metrics)) && metrics.lineCount == 1,
+          "single-line display flattens stored line breaks");
+    w.set_item_expanded(2, true);
+    paint();
+    check(SUCCEEDED(w.row_cache(L"lines")->layout->GetMetrics(&metrics)) && metrics.lineCount == 3 &&
+          w.note().items[2].text == L"第一行\r\nsecond line\n第三行 😀",
+          "expanded display preserves explicit line breaks and Unicode");
+
+    w.note().items[0].text = std::wstring(Store::kMaxItemChars, L'宽');
+    w.mark_items_changed();
+    w.set_item_expanded(0, true);
+    check(w.row_h(0) > w.list_bottom() - w.list_top(), "a fully expanded item may exceed the viewport");
+    w.scroll_into_view(0);
+    check(w.item_rect(0).top == w.list_top(), "oversized item navigation exposes its first line");
+    w.on_wheel(-WHEEL_DELTA);
+    check(w.scroll_ > w.S(6) && w.item_at_y(w.list_top() + w.S(10)) == 0,
+          "wheel scroll reaches the rest of an oversized item");
+    w.scroll_into_view(1);
+    check(w.item_rect(1).top >= w.list_top() && w.item_rect(1).bottom <= w.list_bottom(),
+          "navigation finds the row after an oversized item");
+    w.scroll_into_view(0);
+    w.begin_edit_item(0);
+    SetWindowTextW(w.edit_, L"改短后的条目");
+    w.commit_edit(false);
+    check(w.note().items[0].expanded && w.row_h(0) == w.row_h(),
+          "editing an expanded item refreshes its height");
+    w.undo();
+    check(w.row_h(0) > w.list_bottom() - w.list_top(), "undo refreshes expanded geometry");
+    w.redo();
+    check(w.row_h(0) == w.row_h(), "redo refreshes expanded geometry");
+
+    w.note().items[0].text = long_text;
+    w.mark_items_changed();
+    w.set_item_expanded(0, false);
+    w.scroll_ = 0;
+    w.on_mouse_move(w.S(80), first_y);
+    check(w.hover_scroll_row_ == 0, "collapsed long item animates again");
+    w.remove_item(0);
+    check(w.hover_scroll_row_ == -1 && !w.hover_scroll_layout_, "deleting an animated item cancels its timer");
+    w.undo();
+    w.on_mouse_move(w.S(80), first_y);
+    w.handle(WM_SHOWWINDOW, FALSE, 0);
+    check(w.hover_scroll_row_ == -1 && !w.hover_scroll_layout_, "hiding the note stops animation");
+    w.note().items.clear();
+    w.mark_items_changed();
+    w.scroll_ = 0;
+  }
+
   static void run() {
     TestDirectory dir;
     App& app = App::get();
@@ -478,6 +665,33 @@ struct NoteWindowTestAccess {
     app.handle(WM_APP + 8, TRUE, LPARAM(app.save_generation_));
     check(!app.save_error_notified_, "report current save completion");
 
+    HMENU note_menu = app.build_note_menu(&w);
+    check(GetMenuState(note_menu, kCmdRestart, MF_BYCOMMAND) != UINT(-1),
+          "note menu exposes restart");
+    DestroyMenu(note_menu);
+    w.begin_edit_item(3);
+    SetWindowTextW(w.edit_, L"重启前未按回车的文字 😀");
+    check(app.prepare_shutdown(), "shutdown commits and saves active item edit");
+    Store before_restart;
+    check(before_restart.load() &&
+          before_restart.notes[0]->items[3].text == L"重启前未按回车的文字 😀" &&
+          before_restart.notes[0]->items[3].id == added_id,
+          "restart preparation persists unconfirmed editor text with its original ID");
+    w.begin_rename();
+    SetWindowTextW(w.edit_, L"重启前的便签名");
+    const auto valid_data = read(dir.path / "data.json");
+    std::filesystem::create_directory(dir.path / "data.json.tmp");
+    check(!app.prepare_shutdown(), "failed shutdown save prevents exit or restart");
+    check(w.note().name == L"重启前的便签名" &&
+          read(dir.path / "data.json") == valid_data &&
+          w.edit_kind_ == NoteWindow::EditKind::None,
+          "save failure retains committed edits in memory and leaves valid disk data intact");
+    std::filesystem::remove(dir.path / "data.json.tmp");
+    check(app.prepare_shutdown(), "shutdown can retry after save failure");
+    Store retry_restart;
+    check(retry_restart.load() && retry_restart.notes[0]->name == L"重启前的便签名",
+          "retried shutdown preserves the edited note name");
+
     HDC dc = CreateCompatibleDC(nullptr);
     check(dc != nullptr, "create memory DC");
     OnExit delete_dc{[&] { DeleteDC(dc); }};
@@ -526,6 +740,7 @@ struct NoteWindowTestAccess {
     w.mark_items_changed();
     paint();
     check(w.hint_cache_.layout != nullptr, "empty list caches hint");
+    item_display(w, app, paint, pixels, 640);
     for (int i = 0; i < Store::kMaxItems; ++i) {
       w.note().items.push_back({L"i" + std::to_wstring(i), L"scroll test", false});
     }
@@ -569,6 +784,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     const std::pair<const char*, void (*)()> cases[] = {
         {"storage roundtrip", storage_roundtrip}, {"backup creation and recovery", backup_recovery},
+        {"item display mode compatibility", item_display_storage},
         {"save and recovery failures", save_failures}, {"missing and duplicate IDs", identifiers},
         {"numeric validation", numeric_validation}, {"future schema protection", future_schema},
         {"capacity and Unicode bounds", capacity_and_unicode_bounds},

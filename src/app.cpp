@@ -100,7 +100,7 @@ int App::run() {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
-  save_now();
+  if (!shutdown_prepared_) prepare_shutdown();
   remove_tray_icon();
   UnregisterHotKey(main_, 1);
   UnregisterHotKey(main_, 2);
@@ -293,9 +293,64 @@ void App::schedule_save() {
   reschedule_reminders();
 }
 
-void App::save_now() {
+bool App::save_now() {
   if (main_) KillTimer(main_, kSaveTimer);
-  persist_store();
+  return persist_store();
+}
+
+bool App::prepare_shutdown() {
+  for (auto& window : windows_) window->finish_edit();
+  return save_now();
+}
+
+void App::restart() {
+  if (!prepare_shutdown()) {
+    MessageBoxW(main_, L"数据保存失败，已取消重启。请检查数据目录权限或磁盘空间后重试。",
+                L"ESN", MB_OK | MB_ICONERROR);
+    return;
+  }
+
+  // 子进程继承父进程的等待句柄，等本进程完全退出、单实例互斥量和热键
+  // 都释放后才启动，避免固定延时或 PID 重用造成竞争。只继承这一只句柄。
+  HANDLE parent = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(),
+                       &parent, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0)) {
+    notify(L"ESN", L"无法重启，程序仍保持运行。");
+    return;
+  }
+  SIZE_T bytes = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+  std::vector<unsigned char> storage(bytes);
+  auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+  const bool initialized = InitializeProcThreadAttributeList(attributes, 1, 0, &bytes) != FALSE;
+  bool launched = false;
+  if (initialized && UpdateProcThreadAttribute(attributes, 0,
+          PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &parent, sizeof(parent), nullptr, nullptr)) {
+    const std::wstring exe = exe_path();
+    std::wstring command = L"\"" + exe + L"\" --restart-wait " +
+                           std::to_wstring(reinterpret_cast<uintptr_t>(parent));
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.lpAttributeList = attributes;
+    PROCESS_INFORMATION process{};
+    launched = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+                               EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                               &startup.StartupInfo, &process) != FALSE;
+    if (launched) {
+      CloseHandle(process.hThread);
+      CloseHandle(process.hProcess);
+    }
+  }
+  const DWORD error = GetLastError();
+  if (initialized) DeleteProcThreadAttributeList(attributes);
+  CloseHandle(parent);
+  if (!launched) {
+    logf(L"[app] restart failed err=%lu", error);
+    notify(L"ESN", L"无法启动新进程，程序仍保持运行。");
+    return;
+  }
+  shutdown_prepared_ = true;
+  PostQuitMessage(0);
 }
 
 bool App::persist_store() {
@@ -462,6 +517,7 @@ void App::fire_due_reminders() {
     text += due.front();
     if (due.size() > 1) text += L" 等 " + format_uint(due.size()) + L" 项";
     notify(L"ESN", text);
+    window->refresh_visibility();
     window->invalidate();
   }
   if (changed) save_now();
@@ -530,6 +586,8 @@ HMENU App::build_note_menu(NoteWindow* window) {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCmdNoteHide, L"隐藏到托盘	Ctrl+H");
   AppendMenuW(menu, MF_STRING, kCmdNoteDelete, L"删除便签");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCmdRestart, L"重启 ESN");
   return menu;
 }
 
@@ -588,6 +646,11 @@ HMENU App::build_item_menu(NoteWindow* window, int item_index) {
   HMENU menu = CreatePopupMenu();
   const auto& items = window->note().items;
   const bool has = item_index >= 0 && item_index < int(items.size());
+  if (has) {
+    AppendMenuW(menu, MF_STRING, kCmdItemToggleExpanded,
+                items[size_t(item_index)].expanded ? L"一行显示" : L"完整展示内容");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  }
   if (has && items[size_t(item_index)].remind > 0) {
     std::wstring label = L"提醒：" + format_clock(items[size_t(item_index)].remind);
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, label.c_str());
@@ -680,8 +743,21 @@ void App::handle_command(int id) {
         context_note_->delete_item(context_item_);
       }
       break;
+    case kCmdItemToggleExpanded:
+      if (context_note_ && context_item_ >= 0 &&
+          context_item_ < int(context_note_->note().items.size())) {
+        const bool expanded = context_note_->note().items[size_t(context_item_)].expanded;
+        context_note_->set_item_expanded(context_item_, !expanded);
+      }
+      break;
+    case kCmdRestart:
+      restart();
+      break;
     case kCmdExit:
-      PostQuitMessage(0);
+      if (prepare_shutdown()) {
+        shutdown_prepared_ = true;
+        PostQuitMessage(0);
+      }
       break;
     default:
       break;
@@ -752,6 +828,7 @@ void App::on_tray_event(UINT event) {
                   L"开机启动");
       AppendMenuW(menu, MF_STRING, kCmdSettings, L"设置…");
       AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+      AppendMenuW(menu, MF_STRING, kCmdRestart, L"重启 ESN");
       AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
       SetForegroundWindow(main_);
       const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,

@@ -10,3 +10,17 @@ CMakeUserPresets.json
 compile_commands.json
 .clangd
 .cache/
+
+# Local note data, recovery copies, logs, and credentials
+data/
+data.json
+data.json.*
+recovery-data*.json
+*.log
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12

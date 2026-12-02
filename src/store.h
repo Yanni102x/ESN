@@ -10,6 +10,7 @@ struct Item {
   bool done = false;
   int indent = 0;
   long long remind = 0;  // Unix 毫秒；0 = 无提醒
+  bool expanded = false;  // true = 自动换行完整展示，false = 单行
 };
 
 struct Note {

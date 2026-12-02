@@ -431,6 +431,7 @@ bool Store::parse(const char* json, size_t size) {
             }
             item.text = clamp_text(get_str(iv, "text"), kMaxItemChars);
             item.done = get_bool(iv, "done", false);
+            item.expanded = get_bool(iv, "expanded", false);
             item.indent = std::clamp(get_int(iv, "indent", 0), 0, kMaxIndent);
             const long long remind = get_i64(iv, "remind", 0);
             item.remind = remind > 0 && remind <= kMaxUnixMs ? remind : 0;
@@ -531,6 +532,10 @@ bool Store::prepare_save(SaveData* data) {
       item_size.add("text", value_size);
       yyjson_mut_obj_add_bool(doc, iv, "done", item.done);
       item_size.add("done", item.done ? 4 : 5);
+      if (item.expanded) {
+        yyjson_mut_obj_add_bool(doc, iv, "expanded", true);
+        item_size.add("expanded", 4);
+      }
       yyjson_mut_obj_add_int(doc, iv, "indent", item.indent);
       item_size.add("indent", json_integer_size(item.indent));
       if (item.remind > 0) {

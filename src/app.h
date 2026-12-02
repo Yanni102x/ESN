@@ -34,8 +34,10 @@ enum : int {
   kCmdItemRemindClear,
   kCmdItemRemindCustom,
   kCmdItemDelete,
+  kCmdItemToggleExpanded,
 
   kCmdExit = 3201,
+  kCmdRestart,
 };
 
 struct TextFormats {
@@ -74,7 +76,7 @@ class App {
   bool set_hotkey(int which, const Hotkey& hk);
   void reapply_hotkeys(bool notify_failure);
   void schedule_save();
-  void save_now();
+  bool save_now();
 
   void new_note();
   void show_all();
@@ -104,6 +106,8 @@ class App {
   std::wstring exe_path();
   void fire_due_reminders();
   bool persist_store();
+  bool prepare_shutdown();
+  void restart();
   void save_in_background();
   void report_save_result(bool ok);
   void notify(const std::wstring& title, const std::wstring& text);
@@ -130,6 +134,7 @@ class App {
   int context_item_ = -1;
   bool tray_added_ = false;
   bool save_error_notified_ = false;
+  bool shutdown_prepared_ = false;
   bool hotkey_ok_[2]{};
   UINT msg_activate_ = 0;
   UINT msg_taskbar_created_ = 0;

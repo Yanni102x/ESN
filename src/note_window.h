@@ -17,12 +17,14 @@ class NoteWindow {
 
   void invalidate();
   void begin_rename();
+  void finish_edit();
   void sync_topmost();
   void show(bool visible);
   void ensure_visible();
   void refresh_theme();
   void refresh_visibility();
   void delete_item(int item_index);
+  void set_item_expanded(int item_index, bool expanded);
 
  private:
   friend struct NoteWindowTestAccess;
@@ -38,7 +40,9 @@ class NoteWindow {
   struct RowCache {
     std::wstring text;
     bool done = false;
+    bool expanded = false;
     float width = 0;
+    float height = 0;
     ComPtr<IDWriteTextLayout> layout;
     std::wstring clock_text;
     ComPtr<IDWriteTextLayout> clock_layout;
@@ -54,6 +58,10 @@ class NoteWindow {
   void on_dpi_changed(int dpi, const RECT* suggested);
   void on_mouse_move(int x, int y);
   void on_mouse_leave();
+  void start_hover_scroll(int row);
+  void stop_hover_scroll();
+  void advance_hover_scroll(ULONGLONG now);
+  void on_hover_scroll_timer();
   void on_lbutton_down(int x, int y);
   void on_lbutton_up();
   void on_lbutton_dblclk(int x, int y);
@@ -80,6 +88,14 @@ class NoteWindow {
   int header_h() const;
   int footer_h() const;
   int row_h() const;
+  int row_h(int visible_row) const;
+  int row_offset(int visible_row) const;
+  int row_from_offset(int offset) const;
+  void ensure_row_geometry() const;
+  float item_text_left(const Item& item) const;
+  float item_text_width(const Item& item) const;
+  ComPtr<IDWriteTextLayout> make_row_layout(const Item& item, float height,
+                                            bool untrimmed = false) const;
   int pad() const;
   int list_top() const;
   int list_bottom() const;
@@ -138,6 +154,11 @@ class NoteWindow {
   int height_ = 0;
   int scroll_ = 0;
   int hover_row_ = -1;
+  int hover_scroll_row_ = -1;
+  float hover_scroll_offset_ = 0;
+  float hover_scroll_limit_ = 0;
+  ULONGLONG hover_scroll_started_ = 0;
+  ComPtr<IDWriteTextLayout> hover_scroll_layout_;
   int selected_ = -1;
   bool tracking_leave_ = false;
   bool dragging_ = false;
@@ -164,6 +185,8 @@ class NoteWindow {
   std::vector<std::pair<std::wstring, RowCache>> cache_;
   mutable std::vector<int> visible_cache_;
   mutable bool visible_cache_valid_ = false;
+  mutable std::vector<int> row_offsets_;
+  mutable bool row_geometry_valid_ = false;
   TextCache title_cache_, hint_cache_, add_cache_, count_cache_;
   bool dark_frame_applied_ = false;
 };
